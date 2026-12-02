@@ -1,5 +1,8 @@
 # WinDynamicIsland — Desktop Shelf & Media Widget for Windows 11
 
+![WinDynamicIsland Preview](preview.png)
+
+
 **WinDynamicIsland** is a sleek, customizable macOS-style Dynamic Island floating shelf for **Windows 11**, designed to keep your desktop completely clean by storing all your folders, shortcuts, apps, and files inside a smooth translucent pill at the top of your screen.
 
 ---
