@@ -1,4 +1,5 @@
-﻿import sys, os, json, shutil, winreg, ctypes, subprocess
+from PyQt6.QtWidgets import QSpinBox
+import sys, os, json, shutil, winreg, ctypes, subprocess
 from pathlib import Path
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QHBoxLayout, QVBoxLayout, QLabel,
@@ -8,7 +9,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QPropertyAnimation, QEasingCurve, QRect, QTimer, QFileInfo, QSize, QTime
 from PyQt6.QtGui import QIcon, QPainter, QColor, QBrush, QPen, QAction, QPixmap, QPainterPath, QImage, QConicalGradient, QCursor
-from island_addons import IslandEyesWidget, OvalBatteryBadge, is_foreground_fullscreen, BatteryScannerThread, MediaScannerThread, send_media_command
+from island_addons import IslandEyesWidget, OvalBatteryBadge, is_foreground_fullscreen, BatteryScannerThread, MediaScannerThread, send_media_command, DownloadScannerThread, format_speed
 
 try:
     import psutil
@@ -23,7 +24,7 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 TRANSLATIONS = {
     "ru": {
         "tab_all": "Всё", "tab_games": "Игры", "tab_folders": "Папки", "tab_clip": "Буфер",
-        "btn_desktop": "+ Рабочий стол", "btn_file": "+ Файл",
+        "btn_desktop": "+ Раб. стол", "btn_file": "+ Файл",
         "hint_empty": "Перетащи сюда папки, ярлыки или файлы с рабочего стола",
         "hint_clip": "История буфера обмена пуста. Скопируй текст или картинку!",
         "ctx_open": "Открыть", "ctx_locate": "Расположение файла",
@@ -164,7 +165,15 @@ class SettingsDialog(QDialog):
         self.sl_alpha = self.add_sl(layout, tr("lbl_alpha"), 120, 252, island.settings["bg_alpha"])
         for lbl_k, btn_k, attr, fn in (("lbl_bg", "btn_bg", "bg_color", self.pick_bg), ("lbl_acc", "btn_acc", "accent_color", self.pick_acc)):
             r = QHBoxLayout(); r.addWidget(QLabel(tr(lbl_k))); b = QPushButton(f"{tr(btn_k)} ({island.settings[attr]})"); b.clicked.connect(fn); setattr(self, btn_k, b); r.addWidget(b); layout.addLayout(r)
-        self.chk_eyes = QCheckBox("Анимированные глазки / Animated eyes"); self.chk_eyes.setChecked(island.settings.get("show_eyes", True)); self.chk_eyes.stateChanged.connect(self.apply_live); layout.addWidget(self.chk_eyes)
+        re = QHBoxLayout()
+        self.chk_eyes = QCheckBox("Глазки / Eyes"); self.chk_eyes.setChecked(island.settings.get("show_eyes", True)); self.chk_eyes.stateChanged.connect(self.apply_live)
+        self.combo_emo = QComboBox()
+        for em_id, em_lbl in (("normal", "Обычные / Normal"), ("auto", "Авто-рандом / Auto"), ("love", "❤️ Сердечки"), ("cool", "😎 Очки"), ("happy", "😊 Счастье"), ("dance", "💃 Танец / Dance"), ("surprised", "😲 Удивление"), ("angry", "😠 Злость")):
+            self.combo_emo.addItem(em_lbl, em_id)
+        e_idx = self.combo_emo.findData(island.settings.get("eye_mode", "normal"))
+        self.combo_emo.setCurrentIndex(e_idx if e_idx >= 0 else 0)
+        self.combo_emo.currentIndexChanged.connect(self.apply_live)
+        re.addWidget(self.chk_eyes); re.addWidget(self.combo_emo, 1); layout.addLayout(re)
         self.chk_fs = QCheckBox("Скрывать в играх / Auto-hide in games"); self.chk_fs.setChecked(island.settings.get("hide_fullscreen", True)); self.chk_fs.stateChanged.connect(self.apply_live); layout.addWidget(self.chk_fs)
         rg = QHBoxLayout()
         self.chk_glow = QCheckBox("Обводка / Border"); self.chk_glow.setChecked(island.settings.get("glow_border", True)); self.chk_glow.stateChanged.connect(self.apply_live)
@@ -189,7 +198,15 @@ class SettingsDialog(QDialog):
     def apply_live(self):
         s = self.island.settings
         s["compact_w"], s["expanded_w"], s["expanded_h"], s["bg_alpha"] = self.sl_cw.value(), self.sl_ew.value(), self.sl_eh.value(), self.sl_alpha.value()
-        s["show_mouse"], s["show_sys"], s["show_eyes"], s["hide_fullscreen"], s["glow_border"], s["anim_border"] = self.chk_mouse.isChecked(), self.chk_sys.isChecked(), self.chk_eyes.isChecked(), self.chk_fs.isChecked(), self.chk_glow.isChecked(), self.chk_anim.isChecked()
+        s["show_mouse"] = self.chk_mouse.isChecked()
+        s["show_sys"] = self.chk_sys.isChecked()
+        s["show_eyes"] = self.chk_eyes.isChecked()
+        s["hide_fullscreen"] = self.chk_fs.isChecked()
+        s["glow_border"] = self.chk_glow.isChecked()
+        s["anim_border"] = self.chk_anim.isChecked()
+        s["eye_mode"] = self.combo_emo.currentData()
+        if hasattr(self, "combo_pmedia"):
+            s["pill_media"] = self.combo_pmedia.currentData()
         self.island.apply_settings()
     def reset_def(self):
         lg = self.island.settings["lang"]; self.island.settings = self.island.default_settings(); self.island.settings["lang"] = lg
@@ -202,6 +219,14 @@ class DynamicIsland(QWidget):
         self.settings = self.default_settings()
         self.current_tab, self.is_expanded, self.is_strip, self.menu_open = "all", False, False, False
         self.reordering_idx, self.drag_offset, self._b_angle = None, None, 0.0
+        self._net_prev = psutil.net_io_counters() if HAS_PSUTIL else None
+        self._dl_sizes = {}
+        self._dl_active = False
+        self._dl_done_ticks = 0
+        self._shutdown_sec = 0
+        self._marquee_txt = ''
+        self._marquee_pos = 0
+        self._dl_folder = str(Path(os.path.expanduser("~")) / "Downloads")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
@@ -209,7 +234,7 @@ class DynamicIsland(QWidget):
         VAULT_DIR.mkdir(parents=True, exist_ok=True)
         self.load_config(); self.init_ui(); self.setup_tray()
         scr = QApplication.primaryScreen().geometry()
-        cw = max(self.settings["compact_w"], 146 if self.settings.get("show_eyes", True) else 100)
+        cw = max(self.settings["compact_w"], 215 if getattr(self, "_shutdown_sec", 0) > 0 else (146 if self.settings.get("show_eyes", True) else 100))
         sx = self.settings.get("pos_x") if self.settings.get("pos_x") is not None else (scr.width() - cw) // 2
         sy = self.settings.get("pos_y") if self.settings.get("pos_y") is not None else 6
         self.anchor_cx, self.anchor_y = sx + cw // 2, sy
@@ -222,21 +247,33 @@ class DynamicIsland(QWidget):
         self.fs_timer = QTimer(self); self.fs_timer.timeout.connect(self.check_fs); self.fs_timer.start(1500)
         self.bat_timer = QTimer(self); self.bat_timer.timeout.connect(self.start_bat_scan); self.bat_timer.start(8000); QTimer.singleShot(500, self.start_bat_scan)
         self.media_timer = QTimer(self); self.media_timer.timeout.connect(self.start_media_scan); self.media_timer.start(2200); QTimer.singleShot(300, self.start_media_scan)
-        self.eyes_widget.setVisible(self.settings.get("show_eyes", True))
+        self.dl_timer = QTimer(self); self.dl_timer.timeout.connect(self.start_dl_scan); self.dl_timer.start(1500)
+        self.media_dot.setStyleSheet(f"color: {self.settings['accent_color']}; font-size: 10px; font-weight: 700; background: transparent;"); self.eyes_widget.setVisible(self.settings.get("show_eyes", True)); self.eyes_widget.set_emotion_mode(self.settings.get("eye_mode", "normal"))
 
     def default_settings(self):
-        return {"lang": detect_system_lang(), "compact_w": 146, "expanded_w": 600, "expanded_h": 295, "bg_color": "#281423", "bg_alpha": 225, "accent_color": "#A855F7", "show_mouse": True, "show_sys": True, "show_eyes": True, "hide_fullscreen": True, "glow_border": True, "anim_border": True, "border_color": "#A855F7", "pos_x": None, "pos_y": None}
+        return {"lang": detect_system_lang(), "compact_w": 146, "expanded_w": 600, "expanded_h": 295, "bg_color": "#281423", "bg_alpha": 225, "accent_color": "#A855F7", "show_mouse": True, "show_sys": True, "show_net": True, "show_eyes": True, "eye_mode": "normal", "pill_media": "cover_title", "hide_fullscreen": True, "glow_border": True, "anim_border": True, "border_color": "#A855F7", "pos_x": None, "pos_y": None}
     def tr(self, k): return TRANSLATIONS.get(self.settings.get("lang", "ru"), TRANSLATIONS["ru"]).get(k, k)
     def init_ui(self):
         self.main_layout = QVBoxLayout(self); self.main_layout.setContentsMargins(14, 6, 14, 12); self.main_layout.setSpacing(8)
         self.compact_bar = QWidget(); self.compact_bar.setFixedHeight(22)
         cl = QHBoxLayout(self.compact_bar); cl.setContentsMargins(4, 0, 4, 0); cl.setSpacing(8)
         self.media_dot = QLabel("●"); self.media_dot.setStyleSheet("color: #22C55E; font-size: 10px; font-weight: 700; background: transparent;"); self.media_dot.hide()
+        
+        
         self.eyes_widget = IslandEyesWidget(self)
         self.clock_label = QLabel("00:00"); self.clock_label.setStyleSheet("color: #FFFFFF; font-size: 13px; font-weight: 800; background: transparent;")
         self.bat_container = QWidget(); self.bat_layout = QHBoxLayout(self.bat_container); self.bat_layout.setContentsMargins(0,0,0,0); self.bat_layout.setSpacing(4); self.bat_container.hide()
+        self.dl_pill = QLabel("⬇ 0 MB/s"); self.dl_pill.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 800; background: rgba(56,189,248,28); border-radius: 7px; padding: 1px 6px;"); self.dl_pill.hide()
+        self.net_label = QLabel("↓ 0 KB/s  ↑ 0 KB/s"); self.net_label.setStyleSheet("color: #93C5FD; font-size: 11px; font-weight: 700; background: rgba(255,255,255,22); border-radius: 7px; padding: 1px 8px;"); self.net_label.hide()
         self.sys_label = QLabel("CPU 0%  RAM 0%"); self.sys_label.setStyleSheet("color: #FFFFFF; font-size: 11px; font-weight: 700; background: rgba(255,255,255,22); border-radius: 7px; padding: 1px 8px;"); self.sys_label.hide()
-        cl.addWidget(self.media_dot); cl.addWidget(self.eyes_widget); cl.addWidget(self.clock_label); cl.addStretch(); cl.addWidget(self.bat_container); cl.addStretch(); cl.addWidget(self.sys_label)
+        cl.addWidget(self.media_dot); cl.addWidget(self.eyes_widget); self.btn_power = QPushButton("⏻")
+        self.btn_power.setFixedHeight(22)
+        self.btn_power.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_power.setToolTip("Таймер выключения ПК / Shutdown Timer")
+        self.btn_power.setStyleSheet("QPushButton { background: rgba(255,255,255,20); color: #E5E7EB; border: none; border-radius: 7px; padding: 1px 7px; font-size: 11px; font-weight: 800; } QPushButton:hover { background: rgba(239,68,68,140); color: #FFFFFF; }")
+        self.btn_power.clicked.connect(self.open_shutdown_menu)
+        self.btn_power.hide()
+        cl.addWidget(self.clock_label); cl.addWidget(self.btn_power); cl.addWidget(self.dl_pill); cl.addStretch(); cl.addWidget(self.bat_container); cl.addStretch(); cl.addWidget(self.net_label); cl.addWidget(self.sys_label)
         self.main_layout.addWidget(self.compact_bar)
         self.expanded_container = QWidget(); self.expanded_container.hide()
         el = QVBoxLayout(self.expanded_container); el.setContentsMargins(0, 2, 0, 0); el.setSpacing(8)
@@ -248,10 +285,18 @@ class DynamicIsland(QWidget):
         for b in (self.btn_strip, self.btn_shot, self.btn_rec, self.btn_bin, self.btn_set):
             b.setFixedSize(28, 24); b.setCursor(Qt.CursorShape.PointingHandCursor); b.setStyleSheet("QPushButton { background-color: rgba(255,255,255,24); color: #FFFFFF; border: none; border-radius: 8px; font-size: 12px; font-weight: 800; } QPushButton:hover { background-color: rgba(255,255,255,50); }"); tb.addWidget(b)
         self.btn_strip.clicked.connect(self.toggle_strip_mode); self.btn_shot.clicked.connect(self.take_screenshot); self.btn_rec.clicked.connect(self.toggle_recording); self.btn_bin.clicked.connect(self.open_recycle_bin); self.btn_set.clicked.connect(self.open_settings)
-        self.btn_imp, self.btn_add = QPushButton(), QPushButton()
+        self.btn_imp, self.btn_add = QPushButton(), QPushButton(); self.btn_imp.setMinimumWidth(84); self.btn_add.setMinimumWidth(68)
         for b in (self.btn_imp, self.btn_add):
             b.setCursor(Qt.CursorShape.PointingHandCursor); b.setStyleSheet("QPushButton { background-color: rgba(255,255,255,26); color: #FFFFFF; border: none; border-radius: 8px; padding: 4px 9px; font-size: 11px; font-weight: 700; } QPushButton:hover { background-color: rgba(255,255,255,52); }"); tb.addWidget(b)
         self.btn_imp.clicked.connect(self.import_desktop); self.btn_add.clicked.connect(self.add_via_dialog); el.addLayout(tb)
+        self.dl_bar = QPushButton("")
+        self.dl_bar.setFixedHeight(32)
+        self.dl_bar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dl_bar.setStyleSheet("QPushButton { background-color: rgba(56,189,248,24); color: #E0F2FE; border: 1px solid rgba(56,189,248,70); border-radius: 10px; padding: 4px 10px; text-align: left; font-size: 11px; font-weight: 800; } QPushButton:hover { background-color: rgba(56,189,248,42); }")
+        self.dl_bar.clicked.connect(lambda: os.startfile(self._dl_folder) if os.path.exists(self._dl_folder) else None)
+        self.dl_bar.hide()
+        el.addWidget(self.dl_bar)
+
         self.player_bar = QFrame(); self.player_bar.setFixedHeight(42); self.player_bar.setStyleSheet("QFrame { background-color: rgba(255,255,255,18); border-radius: 12px; }"); self.player_bar.hide()
         pl = QHBoxLayout(self.player_bar); pl.setContentsMargins(8, 4, 8, 4); pl.setSpacing(8)
         self.media_cover = QLabel("🎵"); self.media_cover.setFixedSize(32, 32); self.media_cover.setAlignment(Qt.AlignmentFlag.AlignCenter); self.media_cover.setStyleSheet("background-color: rgba(255,255,255,24); border-radius: 8px; font-size: 15px;")
@@ -298,8 +343,8 @@ class DynamicIsland(QWidget):
             tx = max(8, min(scr.width() - sw - 8, self.anchor_cx - sw // 2))
             self.geom_anim.stop(); self.geom_anim.setStartValue(g); self.geom_anim.setEndValue(QRect(tx, self.anchor_y, sw, 4)); self.geom_anim.start()
         else:
-            self.is_strip = False; self.compact_bar.show(); self.eyes_widget.setVisible(self.settings.get("show_eyes", True))
-            cw = max(self.settings["compact_w"], 146 if self.settings.get("show_eyes", True) else 100)
+            self.is_strip = False; self.compact_bar.show(); self.eyes_widget.setVisible(self.settings.get("show_eyes", True)); self.eyes_widget.set_emotion_mode(self.settings.get("eye_mode", "normal"))
+            cw = max(self.settings["compact_w"], 215 if getattr(self, "_shutdown_sec", 0) > 0 else (146 if self.settings.get("show_eyes", True) else 100))
             tx = max(8, min(scr.width() - cw - 8, self.anchor_cx - cw // 2))
             self.geom_anim.stop(); self.geom_anim.setStartValue(g); self.geom_anim.setEndValue(QRect(tx, self.anchor_y, cw, 34)); self.geom_anim.start()
         self.update()
@@ -340,9 +385,148 @@ class DynamicIsland(QWidget):
         else: self.media_cover.setPixmap(QPixmap()); self.media_cover.setText("🎵")
         self.player_bar.show()
 
+    def start_dl_scan(self):
+        if getattr(self, "_dl_busy", False): return
+        self._dl_busy = True
+        self._dlt = DownloadScannerThread(self._dl_sizes, self)
+        self._dlt.dl_updated.connect(self.on_dl_updated)
+        self._dlt.start()
+
+    def on_dl_updated(self, res):
+        scr = QApplication.primaryScreen().geometry()
+        self._dl_busy = False
+        if not res:
+            return
+        self._dl_sizes = res.get("sizes", {})
+        f_info = res.get("file")
+        app_nm = res.get("app")
+        rx_spd = getattr(self, "_last_rx_spd", 0.0)
+        is_downloading = False
+        title = ""
+        spd_val = 0.0
+
+        if f_info:
+            is_downloading = True
+            title = f_info["name"]
+            spd_val = f_info["speed"] if f_info["speed"] > 1024 else rx_spd
+            self._dl_folder = f_info["path"]
+        elif app_nm and rx_spd > 1500 * 1024:
+            is_downloading = True
+            title = app_nm
+            spd_val = rx_spd
+
+        if is_downloading:
+            self._dl_active = True
+            self._dl_done_ticks = 0
+            sp_txt = format_speed(spd_val)
+            short_t = title if len(title) <= 34 else title[:32] + "…"
+            self.dl_bar.setText(f"⬇  {short_t}   •   {sp_txt}")
+            self.dl_bar.setStyleSheet("QPushButton { background-color: rgba(56,189,248,24); color: #E0F2FE; border: 1px solid rgba(56,189,248,70); border-radius: 10px; padding: 4px 10px; text-align: left; font-size: 11px; font-weight: 800; }")
+            self.dl_bar.show()
+            self.dl_pill.setText(f"⬇ {sp_txt}")
+            if not self.is_expanded and not self.is_strip:
+                self.dl_pill.show()
+                g = self.geometry()
+                scr = QApplication.primaryScreen().geometry()
+                cw = max(self.settings["compact_w"], 215)
+                tx = max(8, min(scr.width() - cw - 8, self.anchor_cx - cw // 2))
+                if g.width() != cw:
+                    self.setGeometry(tx, self.anchor_y, cw, 34)
+        else:
+            if self._dl_active:
+                self._dl_active = False
+                self._dl_done_ticks = 2
+                self.dl_bar.setText("✅  Загрузка завершена! (Нажми, чтобы открыть папку)")
+                self.dl_bar.setStyleSheet("QPushButton { background-color: rgba(34,197,94,30); color: #DCFCE7; border: 1px solid rgba(34,197,94,85); border-radius: 10px; padding: 4px 10px; text-align: left; font-size: 11px; font-weight: 800; }")
+                self.dl_bar.show()
+                self.dl_pill.setText("✅ Готово")
+            elif self._dl_done_ticks > 0:
+                self._dl_done_ticks -= 1
+            else:
+                self.dl_bar.hide()
+                if self.dl_pill.isVisible():
+                    self.dl_pill.hide()
+                    if not self.is_expanded and not self.is_strip:
+                        g = self.geometry()
+                        scr = QApplication.primaryScreen().geometry()
+                        cw = max(self.settings["compact_w"], 215 if getattr(self, "_shutdown_sec", 0) > 0 else (146 if self.settings.get("show_eyes", True) else 100))
+                        tx = max(8, min(scr.width() - cw - 8, self.anchor_cx - cw // 2))
+                        self.setGeometry(tx, self.anchor_y, cw, 34)
+
+    def open_shutdown_menu(self):
+        m = QMenu(self)
+        m.setStyleSheet("QMenu { background-color: #18181F; color: #FFFFFF; border: 1px solid #3F3F4E; border-radius: 8px; padding: 4px; } QMenu::item { padding: 6px 14px; border-radius: 5px; } QMenu::item:selected { background-color: #7E22CE; }")
+        for mins, lbl in ((15, "⏱ Выключить через 15 мин"), (30, "⏱ Выключить через 30 мин"), (45, "⏱ Выключить через 45 мин"), (60, "⏱ Выключить через 1 час"), (120, "⏱ Выключить через 2 часа")):
+            act = m.addAction(lbl)
+            act.triggered.connect(lambda checked=False, sec=mins*60: self.set_shutdown_timer(sec))
+        m.addSeparator()
+        act_cust = m.addAction("⌨️ Ввести минуты вручную...")
+        act_cust.triggered.connect(self.ask_custom_shutdown)
+        if self._shutdown_sec > 0:
+            act_off = m.addAction("❌ Отменить таймер выключения")
+            act_off.triggered.connect(lambda: self.set_shutdown_timer(0))
+        m.exec(QCursor.pos())
+
+    def ask_custom_shutdown(self):
+        self.menu_open = True
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Таймер выключения ПК")
+        dlg.setFixedSize(260, 120)
+        dlg.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowCloseButtonHint)
+        dlg.setStyleSheet("QDialog { background-color: #16161B; color: #FFFFFF; font-weight: 700; } QLabel { color: #FFFFFF; font-size: 12px; } QSpinBox { background-color: rgba(255,255,255,24); color: #FFFFFF; border: 1px solid rgba(255,255,255,45); border-radius: 7px; padding: 4px 8px; font-size: 13px; font-weight: 800; } QPushButton { background-color: #7E22CE; color: #FFFFFF; border: none; border-radius: 8px; padding: 5px 14px; font-weight: 800; }")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Через сколько минут выключить ПК?"))
+        sb = QSpinBox(); sb.setRange(1, 1440); sb.setValue(30); sb.setSuffix(" мин")
+        lay.addWidget(sb)
+        btn = QPushButton("Запустить таймер")
+        btn.clicked.connect(dlg.accept)
+        lay.addWidget(btn)
+        ok = dlg.exec()
+        self.menu_open = False
+        if ok:
+            self.set_shutdown_timer(sb.value() * 60)
+        QTimer.singleShot(300, self.check_mouse_leave)
+
+    def set_shutdown_timer(self, seconds: int):
+        self._shutdown_sec = max(0, int(seconds))
+        if self._shutdown_sec > 0:
+            mm, ss = divmod(self._shutdown_sec, 60)
+            hh, mm = divmod(mm, 60)
+            self.btn_power.setText(f"⏻ {hh}:{mm:02d}:{ss:02d}" if hh > 0 else f"⏻ {mm:02d}:{ss:02d}")
+            self.btn_power.setMinimumWidth(68)
+            self.btn_power.setStyleSheet("QPushButton { background: rgba(239,68,68,175); color: #FFFFFF; border: none; border-radius: 7px; padding: 1px 8px; font-size: 11px; font-weight: 800; }")
+            self.btn_power.show()
+            if not self.is_expanded and not self.is_strip:
+                g = self.geometry(); scr = QApplication.primaryScreen().geometry()
+                cw = max(self.settings["compact_w"], 215)
+                tx = max(8, min(scr.width() - cw - 8, self.anchor_cx - cw // 2))
+                self.setGeometry(tx, self.anchor_y, cw, 34)
+        else:
+            self.btn_power.setMinimumWidth(26)
+            self.btn_power.setText("⏻")
+            self.btn_power.setStyleSheet("QPushButton { background: rgba(255,255,255,20); color: #E5E7EB; border: none; border-radius: 7px; padding: 1px 7px; font-size: 11px; font-weight: 800; } QPushButton:hover { background: rgba(239,68,68,140); color: #FFFFFF; }")
+            if not self.is_expanded:
+                self.btn_power.hide()
+
     def update_stats(self):
         self.clock_label.setText(QTime.currentTime().toString("HH:mm"))
-        if HAS_PSUTIL: self.sys_label.setText(f"CPU {int(psutil.cpu_percent(interval=None))}%  RAM {int(psutil.virtual_memory().percent)}%")
+        if getattr(self, "_shutdown_sec", 0) > 0:
+            self._shutdown_sec -= 1
+            mm, ss = divmod(self._shutdown_sec, 60)
+            hh, mm = divmod(mm, 60)
+            self.btn_power.setText(f"⏻ {hh}:{mm:02d}:{ss:02d}" if hh > 0 else f"⏻ {mm:02d}:{ss:02d}")
+            if self._shutdown_sec <= 0:
+                self.btn_power.setText("⏻")
+                subprocess.Popen(["shutdown", "/s", "/t", "0"], creationflags=0x08000000)
+        if HAS_PSUTIL:
+            self.sys_label.setText(f"CPU {int(psutil.cpu_percent(interval=None))}%  RAM {int(psutil.virtual_memory().percent)}%")
+            cur_net = psutil.net_io_counters()
+            if self._net_prev:
+                rx = max(0, cur_net.bytes_recv - self._net_prev.bytes_recv)
+                tx = max(0, cur_net.bytes_sent - self._net_prev.bytes_sent)
+                self._last_rx_spd = float(rx)
+                self.net_label.setText(f"↓ {format_speed(rx)}  ↑ {format_speed(tx)}")
+            self._net_prev = cur_net
         if self.is_expanded and not self.menu_open and self.drag_offset is None and not self.geometry().adjusted(-14,-14,14,14).contains(QCursor.pos()):
             self.collapse_island()
 
@@ -367,13 +551,68 @@ class DynamicIsland(QWidget):
         dlg.move(dx, dy); dlg.exec(); self.menu_open = False; self.save_config(); QTimer.singleShot(300, self.check_mouse_leave)
 
     def apply_settings(self):
-        self.update(); g = self.geometry()
+        self.media_dot.setStyleSheet(f"color: {self.settings['accent_color']}; font-size: 10px; font-weight: 700; background: transparent;")
+        self.update()
+        g = self.geometry()
+        scr = QApplication.primaryScreen().geometry()
         if self.is_expanded:
-            self.expanded_container.setFixedWidth(self.settings["expanded_w"] - 28); self.setGeometry(g.x(), g.y(), self.settings["expanded_w"], self.settings["expanded_h"])
-            self.bat_container.setVisible(self.settings["show_mouse"]); self.sys_label.setVisible(self.settings["show_sys"])
+            self.expanded_container.setFixedWidth(self.settings["expanded_w"] - 28)
+            self.setGeometry(g.x(), g.y(), self.settings["expanded_w"], self.settings["expanded_h"])
+            self.btn_power.show()
+            self.bat_container.setVisible(self.settings["show_mouse"])
+            self.net_label.setVisible(self.settings.get("show_net", True))
+            self.sys_label.setVisible(self.settings["show_sys"])
         elif not self.is_strip:
-            cw = max(self.settings["compact_w"], 146 if self.settings.get("show_eyes", True) else 100); self.eyes_widget.setVisible(self.settings.get("show_eyes", True)); self.setGeometry(g.x(), g.y(), cw, 34)
-        self.refresh_grid()
+            cw = max(self.settings["compact_w"], 215 if getattr(self, "_shutdown_sec", 0) > 0 else (146 if self.settings.get("show_eyes", True) else 100))
+            tx = max(8, min(scr.width() - cw - 8, self.anchor_cx - cw // 2))
+            self.setGeometry(tx, self.anchor_y, cw, 34)
+        self.eyes_widget.setVisible(self.settings.get("show_eyes", True))
+        self.eyes_widget.set_emotion_mode(self.settings.get("eye_mode", "normal"))
+        self.save_config()
+
+    def expand_island(self):
+        self.collapse_timer.stop()
+        if self.is_expanded or self.is_strip:
+            return
+        self.is_expanded = True
+        self.eyes_widget.setVisible(self.settings.get("show_eyes", True))
+        self.btn_power.show()
+        self.bat_container.setVisible(self.settings["show_mouse"])
+        self.net_label.setVisible(self.settings.get("show_net", True))
+        self.sys_label.setVisible(self.settings["show_sys"])
+        self.expanded_container.setFixedWidth(self.settings["expanded_w"] - 28)
+        self.expanded_container.show()
+        g = self.geometry()
+        scr = QApplication.primaryScreen().geometry()
+        ew, eh = self.settings["expanded_w"], self.settings["expanded_h"]
+        tx = max(8, min(scr.width() - ew - 8, self.anchor_cx - ew // 2))
+        self.geom_anim.stop()
+        self.geom_anim.setStartValue(g)
+        self.geom_anim.setEndValue(QRect(tx, self.anchor_y, ew, eh))
+        self.geom_anim.start()
+        self.update()
+
+    def collapse_island(self):
+        if self.is_strip or self.reordering_idx is not None:
+            return
+        self.is_expanded = False
+        self.expanded_container.hide()
+        if getattr(self, "_shutdown_sec", 0) <= 0:
+            self.btn_power.hide()
+        self.bat_container.hide()
+        self.net_label.hide()
+        self.sys_label.hide()
+        self.eyes_widget.setVisible(self.settings.get("show_eyes", True))
+        self.eyes_widget.set_emotion_mode(self.settings.get("eye_mode", "normal"))
+        g = self.geometry()
+        scr = QApplication.primaryScreen().geometry()
+        cw = max(self.settings["compact_w"], 215 if getattr(self, "_shutdown_sec", 0) > 0 else (146 if self.settings.get("show_eyes", True) else 100))
+        tx = max(8, min(scr.width() - cw - 8, self.anchor_cx - cw // 2))
+        self.geom_anim.stop()
+        self.geom_anim.setStartValue(g)
+        self.geom_anim.setEndValue(QRect(tx, self.anchor_y, cw, 34))
+        self.geom_anim.start()
+        self.update()
 
     def refresh_grid(self):
         while self.grid_layout.count():
@@ -395,18 +634,6 @@ class DynamicIsland(QWidget):
             h = QLabel(self.tr("hint_empty")); h.setStyleSheet("color: #E5E7EB; font-size: 12px; font-weight: 700; padding: 35px; background: transparent;"); self.grid_layout.addWidget(h, 0, 0); return
         for pos, (ridx, e) in enumerate(flt): self.grid_layout.addWidget(IslandItemWidget(ridx, e["name"], e["path"], build_safe_pixmap(e["path"], self.icon_provider, 36), self), pos // cols, pos % cols)
 
-    def expand_island(self):
-        self.collapse_timer.stop()
-        if self.is_expanded or self.is_strip: return
-        self.is_expanded = True; self.eyes_widget.hide(); self.bat_container.setVisible(self.settings["show_mouse"]); self.sys_label.setVisible(self.settings["show_sys"]); self.expanded_container.setFixedWidth(self.settings["expanded_w"] - 28); self.expanded_container.show()
-        g = self.geometry(); scr = QApplication.primaryScreen().geometry(); ew, eh = self.settings["expanded_w"], self.settings["expanded_h"]; tx = max(8, min(scr.width() - ew - 8, self.anchor_cx - ew // 2))
-        self.geom_anim.stop(); self.geom_anim.setStartValue(g); self.geom_anim.setEndValue(QRect(tx, self.anchor_y, ew, eh)); self.geom_anim.start(); self.update()
-
-    def collapse_island(self):
-        if not self.is_expanded: return
-        self.is_expanded = False; self.expanded_container.hide(); self.bat_container.hide(); self.sys_label.hide(); self.eyes_widget.setVisible(self.settings.get("show_eyes", True))
-        g = self.geometry(); scr = QApplication.primaryScreen().geometry(); cw = max(self.settings["compact_w"], 146 if self.settings.get("show_eyes", True) else 100); tx = max(8, min(scr.width() - cw - 8, self.anchor_cx - cw // 2))
-        self.geom_anim.stop(); self.geom_anim.setStartValue(g); self.geom_anim.setEndValue(QRect(tx, self.anchor_y, cw, 34)); self.geom_anim.start(); self.update()
     def enterEvent(self, e): self.expand_island() if not self.is_strip else None; super().enterEvent(e)
     def leaveEvent(self, e): self.collapse_timer.start(300) if not self.is_strip else None; super().leaveEvent(e)
     def check_mouse_leave(self): self.collapse_island() if (not self.menu_open and self.drag_offset is None and not self.geometry().contains(QCursor.pos())) else None
@@ -471,7 +698,8 @@ class DynamicIsland(QWidget):
             except Exception: self.items = []
     def save_config(self): CONFIG_DIR.mkdir(parents=True, exist_ok=True); CONFIG_FILE.write_text(json.dumps({"settings": self.settings, "items": self.items}, ensure_ascii=False, indent=2), encoding="utf-8")
     def reset_position(self):
-        scr = QApplication.primaryScreen().geometry(); cw = max(self.settings["compact_w"], 146 if self.settings.get("show_eyes", True) else 100); tx = (scr.width() - cw) // 2
+        scr = QApplication.primaryScreen().geometry(); has_m = bool(getattr(self, "_marquee_txt", "")) and self.settings.get("pill_media", "cover_title") == "cover_title"
+        cw = max(self.settings["compact_w"], 215 if getattr(self, "_shutdown_sec", 0) > 0 else (146 if self.settings.get("show_eyes", True) else 100)); tx = (scr.width() - cw) // 2
         self.anchor_cx, self.anchor_y, self.settings["pos_x"], self.settings["pos_y"] = tx + cw // 2, 6, tx, 6; self.move(tx, 6); self.save_config()
     def setup_tray(self):
         self.tray = QSystemTrayIcon(self); pix = QPixmap(32, 32); pix.fill(Qt.GlobalColor.transparent); p = QPainter(pix); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setBrush(QColor(25, 16, 30)); p.setPen(QPen(QColor(168, 85, 247), 2)); p.drawRoundedRect(2, 8, 28, 16, 8, 8); p.end()
